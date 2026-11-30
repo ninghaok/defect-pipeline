@@ -23,7 +23,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from detected_pipeline.calibration import mask_conf_threshold, recall_first
+from detected_pipeline.calibration import mask_conf_threshold, quantile_higher, recall_first
 from detected_pipeline.masks import internal_mask
 from detected_pipeline.roi import read_image, write_image
 from detected_pipeline.util import atomic_write_json, sha256_file, utc_now
@@ -168,7 +168,11 @@ def materialize(root: Path, train_items: list[tuple[Path, Path | None]], val_ite
 # ---------------------------------------------------------------------------------------------- calibration
 def calibrate_seg(detector, items: list[tuple[Path, Path | None]], rules: dict[str, Any], category: str,
                   roi_mask: Path | None = None) -> dict[str, Any]:
-    """Image threshold (recall-first under the FPR cap) and mask confidence threshold (best mean NG IoU)."""
+    """Image threshold and mask confidence threshold (best mean NG IoU).
+
+    Image threshold rule (``rules["rule"]``): ``recall_first`` (default) = recall-first under the FPR cap;
+    ``ok_quantile`` = quantile of the calibration-OK scores, as the pretrained zero-NG rule (stable with few NG).  A score
+    of 0 means "no instance", so the threshold is never below the smallest positive score."""
     def per_category(key: str, default: float) -> float:
         value = rules.get(key, default)
         return float(value.get(category, value.get("default", default))) if isinstance(value, dict) else float(value)
@@ -187,7 +191,18 @@ def calibrate_seg(detector, items: list[tuple[Path, Path | None]], rules: dict[s
     scores = [r["score"] for r in records]; labels = [r["label"] == "NG" for r in records]
     if not any(labels) or all(labels):
         raise ValueError(f"{category}: calibration needs both OK and NG images")
-    image = recall_first(scores, labels, per_category("target_recall", 0.95), float(rules.get("max_fpr", 0.2)), min_threshold=0.0)
+    if rules.get("rule", "recall_first") == "ok_quantile":
+        ok = [s for s, l in zip(scores, labels) if not l]; q = per_category("quantile", 0.90)
+        threshold = quantile_higher(ok, q)
+        if threshold <= 0.0:
+            positive = [s for s in scores if s > 0.0]
+            threshold = min(positive) if positive else float(np.nextafter(0.0, 1.0))
+        predicted = [s >= threshold for s in scores]
+        image = {"rule": "ok_quantile", "threshold": float(threshold), "quantile": q,
+                 "recall": sum(p and l for p, l in zip(predicted, labels)) / max(1, sum(labels)),
+                 "ok_false_positive_rate": sum(p and not l for p, l in zip(predicted, labels)) / max(1, len(ok))}
+    else:
+        image = recall_first(scores, labels, per_category("target_recall", 0.95), float(rules.get("max_fpr", 0.2)), min_threshold=0.0)
     mask = mask_conf_threshold(ious)
     return {"image_threshold": float(image["threshold"]), "mask_conf_threshold": float(mask["mask_conf_threshold"]),
             "classification": image, "segmentation": {k: v for k, v in mask.items() if k != "curve"},

@@ -15,6 +15,9 @@ config:
   batch_size: 4
   kcenter_batch_size: 16
   boundary_ratio: 0.05
+  # per-image artifacts (nothing downstream reads OK-image maps; the fixed-test visuals are produced separately)
+  save_overlay: false             # overlay.png for NG images (~30 ms each)
+  save_ok_full_artifacts: false   # false: OK images get the 224 score map + empty mask instead of the full-frame map
   roi_masks:
     wa_yuan_detection: roi/qiusaiwaiyuan.png
   thresholds:
@@ -25,7 +28,32 @@ config:
     target_recall: {default: 0.95, wa_yuan_detection: 0.99}
     max_fpr: 0.2
   segmentation:
+    # hybrid rule (mode: hybrid, and categories without a "hottest" entry)
     pixel_quantile: 0.997     # absolute term: quantile of calibration OK pixels
     peak_fraction: 0.7        # relative term: fraction of the image's own peak
     min_area: 128
     max_regions: 3
+    # hottest-region rule (validated 2026-11, results/seg_improve_20261023, batch1_20261116): heat source normalised by
+    # its ROI min / max, region >= cut.  score = the classification heat map (NG probe included); fn_angle / fn_norm =
+    # ADPretrain FeatureNorm map with the pro_angle (shared with PatchCore) / pro_norm projector; a+b = mean of both.
+    mode: hottest             # hottest | hybrid (hybrid = behaviour before 2026-11)
+    max_side: 512             # the region is extracted on the ROI crop downscaled to this longer side
+    hottest:
+      qiumian_fupai: {source: score, cut: 0.90}
+      qiumian_xiepai: {source: score+fn_angle, cut: 0.80}
+      di_mian_detection: {source: fn_angle, cut: 0.80}
+      wa_yuan_detection: {source: fn_norm, cut: 0.80}
+  norm_weight: models/checkpoints_pro_norm.pth   # only loaded when a hottest source uses fn_norm
+  # confirmed NG in the score (linear probe on patch features, see pretrained/ng_scoring.py); enabled: false = before 2026-11.
+  # The lifecycle trains it on the YOLO training split of the confirmed NG only (the calibration split stays unseen).
+  ng_scoring:
+    enabled: true
+    min_train_ng: 5           # probe active from 5 training-split NG (with defect cells) on
+    min_cells_per_ng: 3       # every NG contributes at least its 3 highest-distance defect cells
+    positive_quantile: 0.99   # t99: defect cells must exceed this quantile of calibration-OK patch distances
+    beta: {default: 8.0, di_mian_detection: 32.0}
+    C: {default: 0.01, qiumian_xiepai: 0.001, wa_yuan_detection: 0.1}
+    # from this many confirmed NG on, the threshold comes from the calibration-split NG (usual rule) instead of the
+    # calibration-OK quantile; 0 = never (only the outer ring, where OK and NG separate completely)
+    heldout_threshold_min_ng: {default: 0, wa_yuan_detection: 20}
+    heldout_threshold_rule: ladder   # ladder at any held-out NG count | rule = calibration.choose_image_threshold (recall-first from 30 NG)

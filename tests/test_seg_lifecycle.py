@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from detected_pipeline.feedback import FeedbackStore
 from detected_pipeline.roi import write_image
@@ -55,3 +56,25 @@ class LifecycleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_calibrate_seg_ok_quantile_rule(tmp_path):
+    from detected_pipeline.training.seg_lifecycle import calibrate_seg
+    from detected_pipeline.roi import write_image
+    class Detector:      # score = image mean / 255; OK images 0 (no instance) .. 0.4, NG 0.6
+        def infer(self, image):
+            s = float(image.mean()) / 255
+            mask = np.ones((1,) + image.shape[:2], bool)
+            return s, np.array([s]) if s > 0 else np.zeros(0), np.zeros((1, 4)), mask if s > 0 else np.zeros((0,) + image.shape[:2], bool)
+        @staticmethod
+        def union(masks, keep, shape): return masks[keep].any(axis=0) if keep.any() else np.zeros(shape, bool)
+    items = []
+    for i, v in enumerate([0] * 6 + [51, 77, 102, 0]):
+        p = tmp_path / f"ok{i}.png"; write_image(p, np.full((4, 4, 3), v, np.uint8)); items.append((p, None))
+    ng = tmp_path / "ng.png"; write_image(ng, np.full((4, 4, 3), 153, np.uint8))
+    m = tmp_path / "ng_mask.png"; write_image(m, np.full((4, 4), 255, np.uint8)); items.append((ng, m))
+    result = calibrate_seg(Detector(), items, {"rule": "ok_quantile", "quantile": 0.9}, "cat")
+    assert result["classification"]["rule"] == "ok_quantile"
+    assert result["image_threshold"] == pytest.approx(102 / 255)          # q90 of the 10 OK scores
+    result = calibrate_seg(Detector(), items, {"rule": "ok_quantile", "quantile": 0.5}, "cat")
+    assert result["image_threshold"] == pytest.approx(51 / 255)           # q50 = 0 -> smallest positive score

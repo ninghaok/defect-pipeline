@@ -28,25 +28,38 @@ class RoiCropper:
         self.template = (read_image(self.path, cv2.IMREAD_GRAYSCALE) >= 128) if self.path else None
         if self.template is not None and not self.template.any():
             raise ValueError(f"ROI mask has no selected pixels: {self.path}")
+        self._geometry: dict[tuple[int, int], tuple] = {}
+
+    def _cached(self, shape: tuple[int, int]) -> tuple:
+        """(mask, bbox, valid crop, all valid) per image shape; arrays are read-only (shared between calls)."""
+        shape = (int(shape[0]), int(shape[1]))
+        if shape not in self._geometry:
+            h, w = shape
+            if self.template is None:
+                mask = np.ones((h, w), bool)
+            else:
+                mask = self.template
+                if mask.shape != (h, w):
+                    mask = cv2.resize(mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                if not mask.any():
+                    raise ValueError(f"ROI is empty after resizing: {self.path}")
+                mask = mask.copy()
+            ys, xs = np.where(mask)
+            x1, x2, y1, y2 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+            mask.setflags(write=False)
+            valid = mask[y1:y2, x1:x2]
+            self._geometry[shape] = (mask, (x1, y1, x2, y2), valid, bool(valid.all()))
+        return self._geometry[shape]
 
     def mask_for_shape(self, shape: tuple[int, int]) -> np.ndarray:
-        h, w = shape
-        if self.template is None:
-            return np.ones((h, w), bool)
-        mask = self.template
-        if mask.shape != (h, w):
-            mask = cv2.resize(mask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
-        if not mask.any():
-            raise ValueError(f"ROI is empty after resizing: {self.path}")
-        return mask
+        return self._cached(shape)[0]
 
     def apply(self, image: np.ndarray):
         """Return (cropped image, valid mask of the crop, bbox x1,y1,x2,y2 in the full frame)."""
-        mask = self.mask_for_shape(image.shape[:2])
-        ys, xs = np.where(mask)
-        x1, x2, y1, y2 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
-        cropped = image[y1:y2, x1:x2].copy(); valid = mask[y1:y2, x1:x2]
-        cropped[~valid] = FILL_BGR
+        _, (x1, y1, x2, y2), valid, all_valid = self._cached(image.shape[:2])
+        cropped = image[y1:y2, x1:x2].copy()
+        if not all_valid:
+            cropped[~valid] = FILL_BGR
         return cropped, valid, (x1, y1, x2, y2)
 
 
@@ -88,6 +101,13 @@ class FeatureNetworks:
         self.projector.load_state_dict(state["projectors"], strict=True)
         self.projector = self.projector.to(device).eval()
         self.transform = Transform()
+
+    def extra_projector(self, weight: Path):
+        """Another ADPretrain projector on the same encoder (e.g. pro_norm for FeatureNorm segmentation maps)."""
+        from models.projector import MultiScaleAttentionProjector
+        projector = MultiScaleAttentionProjector(self.encoder.feature_dimensions, device=self.device)
+        projector.load_state_dict(torch.load(weight, map_location="cpu", weights_only=False)["projectors"], strict=True)
+        return projector.to(self.device).eval()
 
     def tensor(self, image: np.ndarray, size: int):
         boxed, meta = letterbox(image, size)

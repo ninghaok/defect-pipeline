@@ -4,6 +4,9 @@
   every batch          model-NG fully reviewed; model-OK spot-checked by score segment (top 20 % full, middle 40 %
                        at 10 %, low 40 % at 2 %; an NG in a sample escalates the segment); unreviewed = pseudo OK
   every 5 NG           pretrained threshold re-selected (ladder < 30 NG, recall-first >= 30)
+                       -- or, with ng_scoring enabled (configs/pretrained.yaml): every batch the NG probe is retrained
+                       on the YOLO training split of the confirmed NG and the threshold re-selected (calibration-OK
+                       quantile; per category the calibration-split NG from heldout_threshold_min_ng on)
   40 NG, +20, +40      YOLO-seg candidate: threshold calibration + smoke test -> shadow from the next batch ->
                        judged after >= shadow_min_ng reviewed NG (or shadow_max_batches) -> promote or reject
   every model          evaluated on the fixed test set (report only)
@@ -14,6 +17,7 @@ import argparse
 import json
 import random
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -38,7 +42,7 @@ from detected_pipeline.registry import ModelRegistry
 from detected_pipeline.review import build_review_provider, run_sampled_review
 from detected_pipeline.roi import read_image
 from detected_pipeline.training.runner import smoke_test_seg
-from detected_pipeline.training.seg_lifecycle import confirmed_rows, next_milestone, train_candidate
+from detected_pipeline.training.seg_lifecycle import assign_ng_splits, confirmed_rows, next_milestone, train_candidate
 from detected_pipeline.util import atomic_write_json, sha256_file, utc_now
 
 KEYS = ("recall", "ok_false_positive_rate", "test_auroc", "iou_micro", "mean_iou_all_ng", "error_cost", "tolerant_agreement_micro")
@@ -146,8 +150,14 @@ def main():
     # ------------------------------------------------------------------ fixed test set helpers
     visuals = bool(config.get("fixed_test_visuals", True))
 
+    ng_scoring = bool(getattr(pretrained, "ng_scoring_enabled", lambda _: False)(category))
+
     def pretrained_predict(path):
         from detected_pipeline.pretrained import hybrid_regions
+        if hasattr(pretrained, "infer"):     # plugin API with NG probe / per-category segmentation
+            result = pretrained.infer(category, read_image(path)); mask, stats = pretrained.segment(category, result)
+            boxes = [[*r["bbox_xyxy"], f"#{r['rank']} {r['peak']:.2f}"] for r in stats["regions"]]
+            return {"score": result["score"], "mask": mask, "heat": result["heat"], "boxes": boxes, "extra": {"regions": stats["regions"]}}
         heat, valid = pretrained.detector.heatmap(category, read_image(path)); score = pretrained.detector.image_score(heat, valid)
         seg = pretrained.segmentation
         mask, stats = hybrid_regions(heat, valid, float(pretrained.thresholds[category]["pixel_threshold"]), float(seg.get("peak_fraction", 0.7)),
@@ -168,18 +178,24 @@ def main():
                     "extra": {"mask_conf_threshold": float(mask_threshold), "instances": sorted(instances, key=lambda z: -z["confidence"])[:20]}}
         return predict
 
-    def test_pretrained(role):
+    def test_pretrained(role, report=True):
+        """Fixed test of the current pretrained model; ``report`` False = metrics only (no folders, no visuals)."""
         if not fixed_test:
             return None
-        key = "pretrained-" + fingerprint({"bank": pretrained.detector.categories[category]["manifest"]["fingerprint"],
-                                           "segmentation": pretrained.segmentation,
-                                           "pixel_threshold": pretrained.thresholds[category]["pixel_threshold"],
-                                           "top_fraction": pretrained.detector.top_fraction})
+        if hasattr(pretrained, "state_key"):
+            key = "pretrained-" + pretrained.state_key(category)
+        else:
+            key = "pretrained-" + fingerprint({"bank": pretrained.detector.categories[category]["manifest"]["fingerprint"],
+                                               "segmentation": pretrained.segmentation,
+                                               "pixel_threshold": pretrained.thresholds[category]["pixel_threshold"],
+                                               "top_fraction": pretrained.detector.top_fraction})
         cache = test_cache / key
-        rows = score_fixed_test(fixed_test, pretrained_predict, cache, key, roi_mask, visuals, lambda m: print(m, flush=True))
+        rows = score_fixed_test(fixed_test, pretrained_predict, cache, key, roi_mask, visuals and report, lambda m: print(m, flush=True))
         thresholds = pretrained.thresholds[category]
-        write_test_report(workspace, category, key, role, rows, float(thresholds["image_threshold"]), cache,
-                          {"threshold_rule": thresholds["rule"], "calibration_ng": thresholds.get("calibration_ng", 0)})
+        if report:
+            write_test_report(workspace, category, key, role, rows, float(thresholds["image_threshold"]), cache,
+                              {"threshold_rule": thresholds["rule"], "calibration_ng": thresholds.get("calibration_ng", 0),
+                               "threshold_source": thresholds.get("threshold_source"), "probe": thresholds.get("probe")})
         return fixed_test_metrics(rows, float(thresholds["image_threshold"]))
 
     def test_yolo(model, role):
@@ -204,7 +220,25 @@ def main():
     def confirmed_ng_paths():
         return [Path(r["copy_path"]) for r in confirmed_rows(workspace, category, "NG")]
 
+    def update_pretrained_ng(force=False, final=False):
+        """NG probe on the YOLO training split only, so the calibration split stays unseen by both models
+        (YOLO threshold calibration).  Fixed-test metrics every batch, report folders
+        with visuals at the start, when the probe first becomes active and at the end of the stream."""
+        rows = confirmed_rows(workspace, category, "NG")
+        train, cal = assign_ng_splits(workspace, category, rows, float(life.get("ng_calibration_fraction", 0.25)), int(life.get("split_seed", 42)))
+        result = pretrained.update_ng(category, [(Path(r["copy_path"]), Path(r["mask"])) for r in train],
+                                      [Path(r["copy_path"]) for r in cal], len(rows))
+        first_probe = result["probe_active"] and not state.get("pretrained_probe_active")
+        state["pretrained_probe_active"] = bool(result["probe_active"]); state["last_pretrained_calibration_ng"] = len(rows)
+        test = test_pretrained("production", report=bool(force or first_probe or final))
+        state["history"].append({"event": "pretrained_ng_updated", "at": utc_now(), "batch": state["reviewed_batches"], "confirmed_ng": len(rows),
+                                 **{k: result[k] for k in ("probe_active", "rule", "image_threshold", "threshold_source", "train_ng", "heldout_ng", "probe")},
+                                 "fixed_test": {k: test[k] for k in KEYS} if test else None})
+        print(json.dumps({"pretrained_ng_update": state["history"][-1]}, ensure_ascii=False, default=str), flush=True)
+
     def recalibrate_pretrained(force=False):
+        if ng_scoring:
+            return update_pretrained_ng(force)
         n = len(confirmed_ng_paths()); every = int(life.get("pretrained_recalibrate_every_ng", 5))
         if force or n // every > state["last_pretrained_calibration_ng"] // every:
             result = pretrained.calibrate(category, confirmed_ng_paths()); state["last_pretrained_calibration_ng"] = n
@@ -225,13 +259,25 @@ def main():
                                 metadata={"source_path": str(image)})
         return reviewer.review_prediction(prediction, image)
 
+    def read_ahead(path):
+        """Hash + decode the next stream image in a background thread while the GPU works on the current one."""
+        return sha256_file(path), read_image(path)
+
+    reader = ThreadPoolExecutor(1)
     try:
         for start in range(0, len(paths), batch_size):
             batch = paths[start:start + batch_size]; pending = []
-            for image in batch:
-                digest = sha256_file(image); sample_id = f"{category}-{digest[:16]}"
+            ahead = reader.submit(read_ahead, batch[0]) if batch else None
+            for position, image in enumerate(batch):
+                digest, decoded = ahead.result()
+                if position + 1 < len(batch):
+                    ahead = reader.submit(read_ahead, batch[position + 1])
+                sample_id = f"{category}-{digest[:16]}"
                 context = InferenceContext(sample_id, category, f"{args.batch_id}-{state['reviewed_batches'] + 1:04d}")
-                prediction = official.predict(image, context)
+                if official is pretrained and hasattr(pretrained, "infer"):
+                    prediction = official.predict(image, context, decoded)
+                else:
+                    prediction = official.predict(image, context)
                 if not store.ingest(image, context, prediction):
                     continue
                 shadow_prediction = candidate.predict(image, context) if candidate is not None else None
@@ -357,7 +403,11 @@ def main():
             print(json.dumps({"batch": state["reviewed_batches"], "processed": len(pending), "reviewed": report["reviewed"], "labeled_ng": labeled_ng,
                               "official_model_used": report["official_model"], "next_official_model": next_model,
                               "shadow": state["candidate"]["model_version"] if state.get("candidate") else None, "last_milestone": state["last_milestone"]}, ensure_ascii=False), flush=True)
+        if ng_scoring and official is pretrained and paths:
+            update_pretrained_ng(final=True)     # end of stream: fixed-test report folders of the last pretrained model
+            atomic_write_json(state_path, state)
     finally:
+        reader.shutdown(wait=True)
         if official is not pretrained:
             official.close()
         if candidate is not None:
