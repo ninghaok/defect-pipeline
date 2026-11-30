@@ -47,9 +47,13 @@ lifecycle:
   pseudo_ok_in_training: true
   # Every smoke-tested, threshold-calibrated candidate runs as shadow from the next batch.
   # Judge only on shadow samples after >= shadow_min_ng reviewed NG or shadow_max_batches batches.
-  shadow_min_ng: 10
-  shadow_max_batches: 5
+  shadow_min_ng: 20        # 2026-11-23: 20 reviewed NG (was 10) - C and T5 are too noisy on fewer
+  shadow_max_batches: 10   # judged at the latest after 10 shadow batches even with fewer NG (was 5)
   yolo_thresholds:
+    # 2026-11-23: calibration-OK quantile, as the pretrained zero-NG rule (recall_first on 10-30 calibration NG pushed
+    # YOLO thresholds to 0.001-0.03 and the FPR to 15-19 %); recall_first keeps target_recall / max_fpr
+    rule: ok_quantile
+    quantile: {default: 0.90, wa_yuan_detection: 0.95}
     target_recall: {default: 0.95, wa_yuan_detection: 0.99}
     max_fpr: 0.2
   # Shadow gate: lower 2*FN+FP, equal cost with better T5, OR T5 gain >= 20 percentage points.

@@ -44,6 +44,7 @@ class ReloadablePretrained:
         self._factory = factory
         self._delegate = factory()
         self._preparations = []
+        self._ng_updates = {}
 
     def __getattr__(self, name):
         return getattr(self._delegate, name)
@@ -52,6 +53,13 @@ class ReloadablePretrained:
         result = self._delegate.prepare_category(category, train_ok, calibration_ok)
         self._preparations = [r for r in self._preparations if r[0] != category]
         self._preparations.append((category, list(train_ok), list(calibration_ok)))
+        self._ng_updates.pop(category, None)
+        return result
+
+    def update_ng(self, category, *args, **kwargs):
+        # NG probe state (configs/pretrained.yaml ng_scoring) is replayed after a reload, like prepare_category
+        result = self._delegate.update_ng(category, *args, **kwargs)
+        self._ng_updates[category] = (args, kwargs)
         return result
 
     def close(self):
@@ -78,6 +86,8 @@ class ReloadablePretrained:
                 self._delegate = self._factory()
                 for category, train_ok, calibration_ok in self._preparations:
                     self._delegate.prepare_category(category, train_ok, calibration_ok)
+                for category, (args, kwargs) in self._ng_updates.items():
+                    self._delegate.update_ng(category, *args, **kwargs)
                 if identity(self._delegate.thresholds) != identity(thresholds):
                     raise RuntimeError("Pretrained reload changed calibrated thresholds")
             finally:

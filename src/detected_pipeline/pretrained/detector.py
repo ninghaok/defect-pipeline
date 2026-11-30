@@ -5,6 +5,10 @@ Per category:
   heat map  -> nearest-neighbour distance of every projected residual patch to the memory bank, upsampled
   score     -> mean of the top ``top_fraction`` heat-map pixels inside the ROI
 The memory bank is cached on disk so a restart only re-encodes the 32 reference images.
+
+``embed`` runs the same chain once and keeps the intermediate results (patch features, patch distances, projected
+residuals) so the NG probe and the FeatureNorm segmentation map reuse the single DINOv2 pass; ``heat_from_patches``
+turns any per-patch score into the full-frame heat map exactly as ``heatmap`` does.
 """
 from __future__ import annotations
 
@@ -15,8 +19,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
+from scipy.ndimage import gaussian_filter
 from torch.utils.data import DataLoader, Dataset
 
 from detected_pipeline.roi import read_image
@@ -158,6 +165,84 @@ class PretrainedDetector:
     def score_image(self, category: str, path: Path) -> float:
         heat, valid = self.heatmap(category, read_image(path))
         return self.image_score(heat, valid)
+
+    # ------------------------------------------------------------------ single-pass analysis (NG scoring, segmentation)
+    def geometry(self, category: str, shape: tuple[int, int]) -> dict[str, Any]:
+        """ROI crop + letterbox geometry of a full-frame shape (identical to RoiCropper.apply / letterbox)."""
+        state = self.categories[category]; cache = state.setdefault("geometry", {}); shape = (int(shape[0]), int(shape[1]))
+        if shape not in cache:
+            valid, bbox, valid_crop, all_valid = state["cropper"]._cached(shape)
+            meta = letterbox(np.zeros(valid_crop.shape + (3,), np.uint8), self.size)[1]
+            cache[shape] = {"shape": shape, "valid": valid, "bbox": bbox, "valid_crop": valid_crop, "meta": meta, "all_valid": all_valid}
+        return cache[shape]
+
+    def crop_score(self, category: str, map224: np.ndarray, shape: tuple[int, int]) -> float:
+        """Image score from the 224 map without building the full-frame heat map: the top fraction of the ROI-crop heat
+        inside the ROI is exactly the set of values ``image_score(*place(...))`` uses."""
+        g = self.geometry(category, shape); vc = g["valid_crop"]
+        crop_heat = unbox(map224, vc.shape, g["meta"])
+        return top_fraction_mean(crop_heat if g["all_valid"] else crop_heat[vc], self.top_fraction)
+
+    @torch.inference_mode()
+    def embed(self, category: str, image: np.ndarray) -> dict[str, Any]:
+        """One DINOv2 pass -> PatchCore patch features (h*w, C) and distances d_OK (h*w,), plus the residual and projected
+        layers (for FeatureNorm).  The patch features and d_OK are those of ``PatchCore._embed`` / ``_predict``."""
+        state = self.categories[category]; pc = state["patchcore"]
+        cropped, _, _ = state["cropper"].apply(image)
+        tensor, _ = self.networks.tensor(cropped, self.size)
+        from ad_models.patchcore.utils import get_matched_ref_features, get_residual_features
+        layers = self.networks.encoder.encode_image_from_tensors(tensor.to(torch.float).to(self.device), shape="img")
+        residual = get_residual_features(layers, get_matched_ref_features(layers, state["bank"]))
+        projected = self.networks.projector(*residual)
+        feats = [pc.patch_maker.patchify(x.to(torch.float), return_spatial_info=True) for x in projected[-3:]]
+        shapes = [x[1] for x in feats]; feats = [x[0] for x in feats]; ref = shapes[0]
+        for i in range(1, len(feats)):        # same resampling of the coarser layers as PatchCore._embed
+            f = feats[i].reshape(feats[i].shape[0], shapes[i][0], shapes[i][1], *feats[i].shape[2:]).permute(0, -3, -2, -1, 1, 2)
+            base = f.shape; f = f.reshape(-1, *f.shape[-2:])
+            f = F.interpolate(f.unsqueeze(1), size=(ref[0], ref[1]), mode="bilinear", align_corners=False).squeeze(1)
+            f = f.reshape(*base[:-2], ref[0], ref[1]).permute(0, -2, -1, 1, 2, 3)
+            feats[i] = f.reshape(len(f), -1, *f.shape[-3:])
+        feats = [x.reshape(-1, *x.shape[-3:]) for x in feats]
+        patches = pc.forward_modules["preadapt_aggregator"](pc.forward_modules["preprocessing"](feats))
+        dok = np.asarray(pc.anomaly_scorer.predict([patches.detach().cpu().numpy()])[0], np.float32)
+        return {"feats": patches.detach().float(), "dok": dok, "grid": (int(ref[0]), int(ref[1])),
+                "residual": residual, "projected": projected, "shape": tuple(image.shape[:2])}
+
+    def heat_from_patches(self, category: str, patch_scores: np.ndarray, grid: tuple[int, int],
+                          shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+        """Per-patch scores -> full-frame heat map and ROI mask, the same steps as ``heatmap``."""
+        return self.place(category, self.map224(category, patch_scores, grid), shape)
+
+    def map224(self, category: str, patch_scores: np.ndarray, grid: tuple[int, int]) -> np.ndarray:
+        """Per-patch scores -> 224 canvas (bilinear upsampling + Gaussian sigma 4 of the PatchCore segmentor)."""
+        pc = self.categories[category]["patchcore"]
+        out = pc.anomaly_segmentor.convert_to_segmentation(np.asarray(patch_scores, np.float32).reshape(1, *grid))[0]
+        return np.asarray(out, np.float32)
+
+    def place(self, category: str, map224: np.ndarray, shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+        """Letterboxed 224 map -> full frame (outside the ROI = ROI minimum), as in ``heatmap``."""
+        g = self.geometry(category, shape); x1, y1, x2, y2 = g["bbox"]; vc = g["valid_crop"]
+        crop_heat = unbox(map224, vc.shape, g["meta"])
+        floor = float(crop_heat[vc].min()); crop_heat[~vc] = floor
+        heat = np.full(g["shape"], floor, np.float32); heat[y1:y2, x1:x2] = crop_heat
+        return heat, g["valid"]
+
+    @torch.inference_mode()
+    def featurenorm_map(self, embedded: dict[str, Any], projector=None, sigma: float = 4.0) -> np.ndarray:
+        """ADPretrain FeatureNorm map on the 224 canvas: per layer sqrt(|z| + 1) - 1, bilinear to 224, layer mean,
+        Gaussian sigma 4.  ``projector`` None = reuse the PatchCore (pro_angle) projection of ``embed``."""
+        layers = embedded["projected"] if projector is None else projector(*embedded["residual"])
+        score = torch.zeros((1, 1, self.size, self.size), device=self.device)
+        for z in layers:
+            v = torch.sqrt(z.permute(0, 2, 3, 1).norm(dim=-1) + 1) - 1
+            score += F.interpolate(v[:, None].float(), size=(self.size, self.size), mode="bilinear", align_corners=True)
+        return gaussian_filter((score / len(layers))[0, 0].cpu().numpy(), sigma).astype(np.float32)
+
+    def crop_map(self, category: str, map224: np.ndarray, shape: tuple[int, int], max_side: int) -> np.ndarray:
+        """Letterboxed 224 map -> ROI-crop map downscaled so its longer side is <= max_side (segmentation only)."""
+        g = self.geometry(category, shape); ch, cw = g["valid_crop"].shape; s = min(1.0, max_side / max(ch, cw))
+        top, left, nh, nw = g["meta"]
+        return cv2.resize(map224[top:top + nh, left:left + nw], (max(1, round(cw * s)), max(1, round(ch * s))), interpolation=cv2.INTER_LINEAR)
 
     def ok_pixel_sample(self, category: str, paths: list[Path], per_image: int = 20000) -> np.ndarray:
         rng = np.random.default_rng(self.seed); samples = []
