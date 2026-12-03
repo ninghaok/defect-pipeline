@@ -343,7 +343,8 @@ def main():
                                 for r in state["shadow_rows"])
                 if shadow_ng >= int(life.get("shadow_min_ng", 10)) or state["shadow_batches"] >= int(life.get("shadow_max_batches", 5)):
                     verdict = compare_models([r.get("official_metrics", {}) for r in state["shadow_rows"]],
-                                             [r.get("shadow_metrics", {}) for r in state["shadow_rows"]])
+                                             [r.get("shadow_metrics", {}) for r in state["shadow_rows"]],
+                                             per_category(life.get("promotion_quality_gate"), category, None))
                     verdict.update(stage="shadow", reviewed=len(state["shadow_rows"]), ng=shadow_ng, batches=state["shadow_batches"], model_version=state["candidate"]["model_version"])
                     atomic_write_json(workspace / "promotion_reports" / category / f"shadow_{state['candidate']['model_version']}.json", verdict)
                     meta_path = registry.root / category / "versions" / state["candidate"]["model_version"] / "model.json"
