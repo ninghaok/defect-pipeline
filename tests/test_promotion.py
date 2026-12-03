@@ -140,3 +140,41 @@ def test_large_tolerance_gain_can_offset_an_additional_miss():
 def test_large_gain_still_requires_paired_valid_ok_and_ng():
     assert compare_models([ng("a", 10)], [ng("a", 100)])["decision"] == "reject"
     assert compare_models([ng("a", 10), ok("b")], [ng("other", 100), ok("b")])["decision"] == "reject"
+
+
+
+GATE = {"min_recall": 0.95, "max_fpr": 0.05}
+
+
+def _cohort(missed=0, alarms=0, inter=50, n_ng=20, n_ok=100):
+    """n_ng NG (the first ``missed`` not detected, the rest IoU inter/100) and n_ok OK (the first ``alarms`` flagged)."""
+    return ([ng(f"n{i}", intersection=inter, detected=i >= missed) for i in range(n_ng)]
+            + [ok(f"o{i}", i < alarms) for i in range(n_ok)])
+
+
+@pytest.mark.parametrize("candidate,official,expected,reason", [
+    # both qualified -> equal classifiers, IoU decides (C would reject: official C 1, candidate C 6)
+    (dict(missed=1, alarms=4, inter=80), dict(alarms=1), "promote", "equal_quality_better_iou"),
+    (dict(missed=1, alarms=5, inter=80), dict(alarms=1), "promote", "equal_quality_better_iou"),   # 95 % / 5 % boundaries
+    (dict(alarms=1, inter=50), dict(alarms=1), "reject", "equal_quality_no_iou_gain"),
+    (dict(inter=40), dict(alarms=3), "reject", "equal_quality_no_iou_gain"),                     # lower C, worse IoU
+    (dict(missed=2, inter=90), dict(alarms=1), "reject", "candidate_below_quality_gate"),         # recall 0.90
+    (dict(alarms=6, inter=90), dict(alarms=1), "reject", "candidate_below_quality_gate"),         # FPR 6 %
+    (dict(alarms=2, inter=40), dict(alarms=10), "promote", "official_below_quality_gate"),        # official FPR 10 %
+])
+def test_outer_ring_quality_gate_then_iou(candidate, official, expected, reason):
+    result = compare_models(_cohort(**official), _cohort(**candidate), GATE)
+    assert (result["decision"], result["reason"]) == (expected, reason)
+    assert result["rule"] == "shadow_quality_gate_then_iou_v1" and result["quality_gate"] == GATE
+
+
+def test_without_gate_the_cost_rule_still_applies():
+    official, candidate = _cohort(alarms=1), _cohort(missed=1, alarms=4, inter=60)    # C 1 -> 6, T5 +7 points
+    result = compare_models(official, candidate)
+    assert result["rule"] == "shadow_cost_t5_capped_gain20_v3" and result["decision"] == "reject"
+    assert result["candidate"]["error_cost"] > result["official"]["error_cost"]
+    assert compare_models(official, candidate, GATE)["reason"] == "equal_quality_better_iou"   # the outer-ring rule switches
+
+
+def test_quality_gate_still_requires_paired_valid_rows():
+    assert compare_models(_cohort(), _cohort(n_ok=99), GATE)["reason"] == "unpaired_samples"
